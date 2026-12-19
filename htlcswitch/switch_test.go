@@ -21,6 +21,7 @@ import (
 	"github.com/davecgh/go-spew/spew"
 	sphinx "github.com/lightningnetwork/lightning-onion"
 	"github.com/lightningnetwork/lnd/actor"
+	"github.com/lightningnetwork/lnd/aliasmgr"
 	"github.com/lightningnetwork/lnd/chainntnfs"
 	"github.com/lightningnetwork/lnd/channeldb"
 	"github.com/lightningnetwork/lnd/contractcourt"
@@ -251,6 +252,10 @@ func TestSwitchForwardMapping(t *testing.T) {
 		// If this is true, then an alias will be used for forwarding.
 		useAlias bool
 
+		// If this is true, forwarding uses the peer alias (local alias
+		// plus one), which is not indexed.
+		usePeerAlias bool
+
 		// This is Alice's channel alias. This may not be set if this
 		// is not an option_scid_alias channel (feature bit).
 		aliceAlias lnwire.ShortChannelID
@@ -401,6 +406,23 @@ func TestSwitchForwardMapping(t *testing.T) {
 			expectErr: true,
 		},
 		{
+			name:         "private option channel unknown alias",
+			alicePrivate: true,
+			optionScid:   true,
+			usePeerAlias: true,
+			aliceAlias: lnwire.ShortChannelID{
+				BlockHeight: 16_000_017,
+				TxIndex:     17,
+				TxPosition:  17,
+			},
+			aliceReal: lnwire.ShortChannelID{
+				BlockHeight: 507500,
+				TxIndex:     18,
+				TxPosition:  18,
+			},
+			expectErr: true,
+		},
+		{
 			name:         "public non-option channel",
 			alicePrivate: false,
 			useAlias:     false,
@@ -453,17 +475,17 @@ func TestSwitchForwardMapping(t *testing.T) {
 			t.Parallel()
 			testSwitchForwardMapping(
 				t, test.alicePrivate, test.zeroConf,
-				test.useAlias, test.optionScid,
-				test.aliceAlias, test.aliceReal,
-				test.expectErr,
+				test.useAlias, test.usePeerAlias,
+				test.optionScid, test.aliceAlias,
+				test.aliceReal, test.expectErr,
 			)
 		})
 	}
 }
 
 func testSwitchForwardMapping(t *testing.T, alicePrivate, aliceZeroConf,
-	useAlias, optionScid bool, aliceAlias, aliceReal lnwire.ShortChannelID,
-	expectErr bool) {
+	useAlias, usePeerAlias, optionScid bool, aliceAlias,
+	aliceReal lnwire.ShortChannelID, expectErr bool) {
 
 	alicePeer, err := newMockServer(
 		t, "alice", testStartingHeight, nil, testDefaultDelta,
@@ -527,8 +549,23 @@ func testSwitchForwardMapping(t *testing.T, alicePrivate, aliceZeroConf,
 
 	// Determine the outgoing SCID to use.
 	outgoingSCID := aliceReal
-	if useAlias {
+	switch {
+	case usePeerAlias:
 		outgoingSCID = aliceAlias
+		outgoingSCID.TxPosition++
+	case useAlias:
+		outgoingSCID = aliceAlias
+	}
+
+	// Onion message forwarding uses the same rules. The lookup must agree
+	// with the forward below.
+	gotLink, err := s.LookupLinkByOutgoingSCID(outgoingSCID)
+	if expectErr {
+		require.ErrorIs(t, err, ErrChannelLinkNotFound)
+		require.Nil(t, gotLink)
+	} else {
+		require.NoError(t, err)
+		require.Equal(t, aliceChannelLink, gotLink)
 	}
 
 	packet := &htlcPacket{
@@ -573,6 +610,7 @@ func testSwitchForwardMapping(t *testing.T, alicePrivate, aliceZeroConf,
 		}
 	}
 }
+
 
 // TestSwitchSendHTLCMapping tests that SendHTLC will properly route packets to
 // zero-conf or option-scid-alias (feature-bit) channels if the confirmed SCID
